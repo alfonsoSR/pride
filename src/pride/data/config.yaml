@@ -1,8 +1,7 @@
 Catalogues:
-  # Station positions (compatible with calc and vtd)
-  station_positions: glo.sit
-  # Station velocities (compatible with calc and vtd)
-  station_velocities: glo.vel
+  # Station positions and velocities (SCHED locations file)
+  station_positions: locations.dat
+  station_velocities: locations.dat
   # Thermal deformation and axis data for antennas
   antenna_parameters: antenna-info.txt
   # Ocean loading parameters for stations
