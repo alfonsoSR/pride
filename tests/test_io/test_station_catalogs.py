@@ -11,7 +11,7 @@ TOL = 1e-15
     [
         (
             "YAMAGU32",
-            np.array([-3502544.259, 3950966.397, 3566381.165]),
+            np.array([-3502544.2588, 3950966.3969, 3566381.1649]),
             False,
         ),  # YAMAGUCHI
         (
@@ -44,10 +44,10 @@ def test_get_station_coordinates(
     ["station", "expected_velocity", "fails"],
     [
         (
-            "WSTRBORK",
-            np.array([-13.53e-3, 17.04e-3, 8.73e-3]),
+            "EFLSBERG",
+            np.array([-0.01431, 0.01675, 0.01077]),
             False,
-        ),  # YAMAGUCHI
+        ),  # EFLSBERG
         (
             "INVALID",
             np.array([0.0, 0.0, 0.0]),
@@ -55,7 +55,7 @@ def test_get_station_coordinates(
         ),  # Fails: Invalid station name
     ],
     ids=[
-        "WSTRBORK",
+        "EFLSBERG",
         "Invalid station name",
     ],
 )
@@ -76,8 +76,8 @@ def test_get_station_velocity(
 
 def test_get_reference_epoch() -> None:
 
-    expected_epoch = time.Time("2000-01-01T00:00:00", scale="utc")
-    reference_epoch = io.load_reference_epoch_for_station_catalog()
+    expected_epoch = time.Time(54660, format="mjd", scale="utc")
+    reference_epoch = io.load_reference_epoch_for_station_catalog("YAMAGU32")
     difference = (reference_epoch - expected_epoch).to_value("s")
     assert isinstance(difference, float)
     assert abs(difference) == 0

@@ -82,7 +82,9 @@ class Station:
         self.__clock_data = clock_parameters
 
         # Get reference epoch, position and velocity for the station
-        self.__ref_epoch = io.load_reference_epoch_for_station_catalog()
+        self.__ref_epoch = io.load_reference_epoch_for_station_catalog(
+            station_name
+        )
         self.__ref_location = io.load_station_coordinates_from_catalog(
             station_name
         )
