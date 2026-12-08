@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING, Any
 import datetime
 from astropy import time
 from ..logger import log
+from .. import uvw
 import numpy as np
 
 if TYPE_CHECKING:
@@ -9,6 +10,8 @@ if TYPE_CHECKING:
     from ..source import Source
     from ..types import Band
     from .baseline import Baseline
+    from ..delays import Delay
+    from ..station.core import Station
 
 
 class Observation:
@@ -21,30 +24,29 @@ class Observation:
     :param tstamps: Collection of epochs in which the source was detected
     """
 
-    __slots__ = (
-        "source",
-        "band",
-        "obs_freq",
-        "tstamps",
-        "baseline",
-        "station",
-        "exp",
-        "icrf2itrf",
-        "seu2itrf",
-        "dot_icrf2itrf",
-        "source_az",
-        "source_el",
-        "source_ra",
-        "source_dec",
-        "tx_epochs",
-        "delays",
-        "delay_dict",
-        "has_delays",
-    )
+    # __slots__ = (
+    #     "source",
+    #     "band",
+    #     "obs_freq",
+    #     "tstamps",
+    #     "baseline",
+    #     "station",
+    #     "icrf2itrf",
+    #     "seu2itrf",
+    #     "dot_icrf2itrf",
+    #     "source_az",
+    #     "source_el",
+    #     "source_ra",
+    #     "source_dec",
+    #     "tx_epochs",
+    #     "delays",
+    #     "delay_dict",
+    #     "has_delays",
+    # )
 
     def __init__(
         self,
-        baseline: "Baseline",
+        station: "Station",
         source: "Source",
         band: "Band",
         tstamps: list[datetime.datetime],
@@ -65,14 +67,12 @@ class Observation:
         self.tstamps = time.Time(
             _tstamps,
             scale="utc",
-            location=baseline.station.tectonic_corrected_location(_tstamps),
+            location=station.tectonic_corrected_location(_tstamps),
         )
-        self.baseline = baseline
-        self.station = baseline.station
+        self.station = station
 
         # Optional properties
         self.obs_freq: "np.ndarray" = NotImplemented
-        self.exp: "Experiment" = NotImplemented
         self.icrf2itrf: "np.ndarray" = NotImplemented
         self.seu2itrf: "np.ndarray" = NotImplemented
         self.dot_icrf2itrf: "np.ndarray" = NotImplemented
@@ -84,6 +84,8 @@ class Observation:
         self.delays: "np.ndarray" = NotImplemented
         self.delay_dict: "dict" = NotImplemented
         self.has_delays: bool = False
+        self.uvw: "np.ndarray" = NotImplemented
+        self.has_uvw: bool = False
 
         return None
 
@@ -95,6 +97,10 @@ class Observation:
         tstamps: list[datetime.datetime],
         experiment: "Experiment",
     ) -> "Observation":
+
+        raise DeprecationWarning(
+            "Initializing observation from experiment is deprecated"
+        )
 
         # Initialize normal observation
         observation = Observation(baseline, source, band, tstamps)
@@ -141,13 +147,19 @@ class Observation:
 
     def __getattribute__(self, name: str) -> Any:
 
+        if name == "baseline":
+            log.fatal("Accessing baseline from observation")
+
         val = super().__getattribute__(name)
         if val is NotImplemented:
-            log.error(f"Attribute {name} is not set for {self.baseline.id}")
+            log.error(
+                f"Attribute {name} is not set for observation of "
+                f"{self.source.name} from {self.station.name}"
+            )
             exit(1)
         return val
 
-    def calculate_delays(self) -> None:
+    def calculate_delays(self, delay_models: list["Delay"]) -> None:
 
         if self.has_delays:
             log.error(
@@ -156,16 +168,61 @@ class Observation:
             )
             exit(1)
 
-        log.debug(
+        log.info(
             f"Calculating delays of {self.source.name} from {self.station.name}"
         )
         delay: np.ndarray = np.zeros_like(self.tstamps.jd)  # type: ignore
         self.delay_dict = {}
-        for delay_model in self.exp.delay_models:
-            val = delay_model.calculate(self)
+        for delay_model in delay_models:
+            val = delay_model.calculate_with_logging(self)
             self.delay_dict[delay_model.name] = val
             delay += val
         self.delays = delay
         self.has_delays = True
 
         return None
+
+    def calculate_uvw(
+        self, method: str, delay_models: list["Delay"]
+    ) -> None:
+        """Calculate UVW projections of the baseline
+
+        :param method: Method to use: "numerical" (derivatives of the geometric delay) or "analytic" (projection of the baseline vector)
+        :param delay_models: Delay models of the experiment. The numerical method requires the Geometric model.
+        """
+
+        if self.has_uvw:
+            log.error(
+                "Attempted to calculate UVW projections twice for observation "
+                f"of {self.source.name} from {self.station.name}"
+            )
+            exit(1)
+
+        log.info(
+            f"Calculating UVW projections ({method}) of {self.source.name} "
+            f"from {self.station.name}"
+        )
+
+        match method:
+            case "numerical":
+                geometric = [m for m in delay_models if m.name == "Geometric"]
+                if len(geometric) == 0:
+                    log.error(
+                        "Failed to calculate UVW projections: The numerical "
+                        "method requires the Geometric delay"
+                    )
+                    exit(1)
+                self.uvw = uvw.calculate_uvw_numerical(self, geometric[0])  # type: ignore
+            case "analytic":
+                self.uvw = uvw.calculate_uvw_analytic(self)
+            case _:
+                log.error(
+                    f"Failed to calculate UVW projections: Invalid method "
+                    f"{method}. Valid options are {list(uvw.UVW_METHODS)}"
+                )
+                exit(1)
+
+        self.has_uvw = True
+
+        return None
+

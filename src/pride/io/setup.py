@@ -1,7 +1,7 @@
 import yaml
 from pathlib import Path
 from typing import Any
-from .resources import internal_file, load_catalog
+from importlib import resources
 
 
 class Setup:
@@ -19,7 +19,8 @@ class Setup:
         external = Path().home() / ".pride"
 
         # Internal configuration
-        internal_config = load_catalog("config.yaml")
+        with resources.open_text("pride.data", "config.yaml") as buffer:
+            internal_config = yaml.safe_load(buffer)
         self.catalogues: dict[str, Any] = internal_config["Catalogues"]
         self.internal: dict[str, Any] = internal_config["Configuration"]
 
@@ -35,5 +36,14 @@ class Setup:
         self.delays: dict[str, dict[str, Any]] = config["Delays"]
         for delay in self.delays.values():
             delay["data"] = external / delay["data"]
+
+        # Doppler predictions [Optional section]
+        self.doppler: dict[str, Any] = config.get("Doppler", {})
+        self.doppler.setdefault("calculate", False)
+
+        # UVW projections [Optional section]
+        self.uvw: dict[str, Any] = config.get("UVW", {})
+        self.uvw.setdefault("calculate", False)
+        self.uvw.setdefault("method", "numerical")
 
         return None

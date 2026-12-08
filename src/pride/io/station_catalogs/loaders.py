@@ -1,60 +1,33 @@
-from ..resources import internal_file, load_catalog
+from ..resources import internal_catalog_path, load_catalog
 import numpy as np
 from pathlib import Path
 from ...logger import log
 from astropy import time
+import re
 
 # Paths to relevant internal catalogs
-INTERNAL_CATALOGS = load_catalog("config.yaml")["Catalogues"]
-ALTERNATIVE_STATION_NAMES = load_catalog("station_names.yaml")
-STATION_COORDINATES = internal_file(INTERNAL_CATALOGS["station_positions"])
-STATION_VELOCITIES = internal_file(INTERNAL_CATALOGS["station_velocities"])
+ALTERNATIVE_STATION_NAMES = load_catalog("alternative_station_names")
+STATION_COORDINATES: Path = internal_catalog_path("station_positions")
+STATION_VELOCITIES: Path = internal_catalog_path("station_velocities")
+
+# Key = value pairs in a locations.dat entry (values may be quoted)
+_KEY_VALUE = re.compile(r"(\w+)\s*=\s*('[^']*'|\"[^\"]*\"|[^\s]+)")
 
 
-def load_reference_epoch_for_station_catalog() -> "time.Time":
-    """Reference epoch of the station coordinates catalog
+def _load_station_entry_from_locations(station_name: str) -> dict[str, str]:
+    """Entry for a station in the station catalogue (SCHED locations file)
 
-    :return reference_epoch: Reference epoch of the station coordinates catalog (UTC)
-    """
-
-    with STATION_COORDINATES.open("r") as file:
-
-        # Initialize variable for line with reference epoch
-        reference_epoch_string: str | None = None
-
-        # Parse file
-        for line in file:
-
-            # Remove leading and trailing whitespace
-            line = line.strip()
-
-            # Check if line contains reference epoch
-            if "EPOCH" in line:
-                reference_epoch_string = line.split()[-1]
-                break
-
-    # If no matching line was found, raise an error
-    if reference_epoch_string is None:
-        log.error(
-            f"Failed to load reference epoch for station coordinates: "
-            f"Reference epoch not found in {STATION_COORDINATES}"
-        )
-        exit(1)
-
-    # Convert to astropy Time object
-    reference_epoch: "time.Time" = time.Time.strptime(
-        reference_epoch_string, "%Y.%m.%d", scale="utc"
-    )
-    return reference_epoch
-
-
-def load_station_coordinates_from_catalog(station_name: str) -> np.ndarray:
-    """ITRF coordinates of a station at reference epoch of the catalog
-
-    Parses the catalog of station coordinates, and returns the cartesian components of the ITRF position vector of the station at the reference epoch of the catalog. The function also uses the internal catalog of alternative station names in case the given name is not the one used in the catalog.
+    The catalogue is a SCHED `locations.dat` file: one entry per station,
+    starting at a line with DBNAME (and optionally DBCODE) and ending at a
+    line with "/". Coordinates (X, Y, Z, m), velocities (DXDT, DYDT, DZDT,
+    m/yr) and the reference epoch (EPOCH, MJD) are given per entry, so
+    different stations can have different reference epochs. Stations with
+    episodic motion can have several entries (valid between BEGIN and END);
+    the one with the latest EPOCH is used. Lines starting with "!" are
+    comments (including whole commented-out entries).
 
     :param station_name: Name of the station
-    :return reference_position: ITRF coordinates of the station at reference epoch of the catalog
+    :return entry: Dictionary with the fields of the matching entry
     """
 
     # Define list of possible names for the station
@@ -62,85 +35,98 @@ def load_station_coordinates_from_catalog(station_name: str) -> np.ndarray:
     if station_name in ALTERNATIVE_STATION_NAMES:
         possible_names += ALTERNATIVE_STATION_NAMES[station_name]
 
+    # Parse all entries in the locations file
+    entries: list[dict[str, str]] = []
+    entry: dict[str, str] | None = None
     with STATION_COORDINATES.open("r") as file:
-
-        # Initialize variable for line with station position
-        matching_position: str | None = None
-
-        # Parse file
         for line in file:
 
             # Remove leading and trailing whitespace
             line = line.strip()
 
             # Skip empty lines and comments
-            if len(line) == 0 or line[0] == "$":
+            if len(line) == 0 or line[0] == "!":
                 continue
 
-            # Check if any of the possible names is in the line
-            if any([name in line for name in possible_names]):
-                matching_position = line
-                break
+            # An entry starts at a line with DBNAME and ends at "/"
+            if entry is None:
+                if "DBNAME=" in line:
+                    entry = {}
+                    entry.update(
+                        (k, v.strip("'\""))
+                        for k, v in _KEY_VALUE.findall(line)
+                    )
+                continue
+            if line == "/":
+                entries.append(entry)
+                entry = None
+                continue
+            entry.update(
+                (k, v.strip("'\"")) for k, v in _KEY_VALUE.findall(line)
+            )
+    if entry is not None:
+        entries.append(entry)
 
-    # If no matching line was found, raise an error
-    if matching_position is None:
+    # Select entries matching any of the possible names (DBNAME or DBCODE)
+    matches: list[dict[str, str]] = [
+        e
+        for e in entries
+        if e.get("DBNAME", "") in possible_names
+        or e.get("DBCODE", "") in possible_names
+    ]
+
+    # If no matching entry was found, raise an error
+    if len(matches) == 0:
         log.error(
-            f"Failed to load coordinates for station {station_name}: "
+            f"Failed to load location for station {station_name}: "
             f"Station not found in {STATION_COORDINATES}"
         )
         exit(1)
 
-    # Turn line into numpy array and return
+    # If several entries match (episodic motion), use the latest EPOCH
+    return max(matches, key=lambda e: float(e.get("EPOCH", "0")))
+
+
+def load_reference_epoch_for_station_catalog(
+    station_name: str,
+) -> "time.Time":
+    """Reference epoch of the station coordinates in the catalog
+
+    :param station_name: Name of the station
+    :return reference_epoch: Epoch of the station coordinates (UTC)
+    """
+
+    entry = _load_station_entry_from_locations(station_name)
+    return time.Time(float(entry["EPOCH"]), format="mjd", scale="utc")
+
+
+def load_station_coordinates_from_catalog(station_name: str) -> np.ndarray:
+    """ITRF coordinates of a station at its reference epoch in the catalog
+
+    Parses the catalog of station locations, and returns the cartesian components of the ITRF position vector of the station at the entry's reference epoch. The function also uses the internal catalog of alternative station names in case the given name is not the one used in the catalog.
+
+    :param station_name: Name of the station
+    :return reference_position: ITRF coordinates of the station at the entry's reference epoch
+    """
+
+    entry = _load_station_entry_from_locations(station_name)
     reference_position: np.ndarray = np.array(
-        matching_position.split()[1:4], dtype=float
+        [entry["X"], entry["Y"], entry["Z"]], dtype=float
     )
     return reference_position
 
 
 def load_station_velocity_from_catalog(station_name: str) -> np.ndarray:
-    """ITRF velocity of a station at reference epoch of the catalog
+    """ITRF velocity of a station from the catalog
 
-    Parses the catalog of station velocities, and returns the cartesian components of the ITRF velocity vector of the station at the reference epoch of the catalog. The function also uses the internal catalog of alternative station names in case the given name is not the one used in the catalog.
+    Parses the catalog of station locations, and returns the cartesian components of the ITRF velocity vector of the station (m/yr). The function also uses the internal catalog of alternative station names in case the given name is not the one used in the catalog.
 
     :param station_name: Name of the station
-    :return reference_position: ITRF velocity of the station at reference epoch of the catalog
+    :return reference_velocity: ITRF velocity of the station
     """
 
-    # Define list of possible names for the station
-    possible_names: list[str] = [station_name]
-    if station_name in ALTERNATIVE_STATION_NAMES:
-        possible_names += ALTERNATIVE_STATION_NAMES[station_name]
-
-    with STATION_VELOCITIES.open("r") as file:
-
-        # Initialize variable for line with station velocity
-        matching_velocity: str | None = None
-
-        # Parse file
-        for line in file:
-
-            # Remove leading and trailing whitespace
-            line = line.strip()
-
-            # Skip empty lines and comments
-            if len(line) == 0 or line[0] == "$":
-                continue
-
-            # Check if any of the possible names is in the line
-            if any([name in line for name in possible_names]):
-                matching_velocity = line
-                break
-
-    # If no matching line was found, raise an error
-    if matching_velocity is None:
-        log.error(
-            f"Failed to load velocity for station {station_name}: "
-            f"Station not found in {STATION_VELOCITIES}"
-        )
-        exit(1)
-
-    # Turn line into numpy array and return
-    reference_velocity: np.ndarray = (
-        np.array(matching_velocity.split()[1:4], dtype=float) * 1e-3
+    entry = _load_station_entry_from_locations(station_name)
+    reference_velocity: np.ndarray = np.array(
+        [entry["DXDT"], entry["DYDT"], entry["DZDT"]], dtype=float
     )
     return reference_velocity

@@ -4,9 +4,8 @@ from typing import TYPE_CHECKING, Any
 from ...logger import log
 from astropy import time
 import numpy as np
+from ...constants import CLIGHT
 from scipy import interpolate
-
-import spiceypy as spice
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -24,13 +23,6 @@ class AntennaDelays(Delay):
     - Temperature at station location (Obtained from site-specific Vienna)
     - Antenna information: Focus type, mount type, foundation height and thermal expansion coefficient and reference temperature
     """
-
-    name = "AntennaDelays"
-    etc = {
-        "url": "https://vmf.geo.tuwien.ac.at/trop_products",
-    }
-    requires_spice = False
-    station_specific = True
 
     def ensure_resources(self) -> None:
 
@@ -62,57 +54,76 @@ class AntennaDelays(Delay):
 
     def load_resources(self) -> dict[str, Any]:
 
-        log.info(f"Loading resources for {self.name} delay")
-
         resources: dict[str, tuple[io.AntennaParameters | None, Any]] = {}
         for baseline in self.exp.baselines:
 
             # Skip if resources are already available for this station
-            station = baseline.station
-            if station in resources:
+            station_name = baseline.station.name
+            if station_name in resources:
                 continue
 
-            # Load antenna parameters from catalog
-            antenna_parameters = io.AntennaParameters.from_catalog_missing_ok(
-                station.name
-            )
-
-            # If antenna parameters are not available, skip this station
-            if antenna_parameters is None:
-                resources[station.name] = (None, None)
-                continue
-
-            # Load atmospheric data from site-specific Vienna files
-            mjd, pressure, temperature, water_vapor_pressure = np.array(
-                [
-                    io.V3GRInterface(
-                        source
-                    ).read_atmospheric_conditions_at_station(station.name)
-                    for source in self.resources["coverage"].values()
-                ]
-            ).T
-
-            # Calculate humidity
-            humidity = self.humidity_model(temperature, water_vapor_pressure)
-
-            # Generate interpolators for atmospheric data
-            interp_type = "linear" if len(mjd) <= 3 else "cubic"
-            atmospheric_interpolators = {
-                "p": interpolate.interp1d(mjd, pressure, kind=interp_type),
-                "TC": interpolate.interp1d(mjd, temperature, kind=interp_type),
-                "hum": interpolate.interp1d(mjd, humidity, kind=interp_type),
-            }
-
-            # Add station to resources
-            resources[station.name] = (
-                antenna_parameters,
-                atmospheric_interpolators,
-            )
+            resources[station_name] = self.load_station_resources(station_name)
 
         return resources
 
+    def load_station_resources(
+        self, station_name: str
+    ) -> tuple[io.AntennaParameters | None, Any]:
+        """Load antenna parameters and atmospheric data for a station
+
+        :param station_name: Name of the station
+        :return: Antenna parameters and interpolators for atmospheric data, or (None, None) if the antenna parameters are not available
+        """
+
+        # Load antenna parameters from catalog
+        antenna_parameters = io.AntennaParameters.from_catalog_missing_ok(
+            station_name
+        )
+
+        # If antenna parameters are not available, skip this station
+        if antenna_parameters is None:
+            return None, None
+
+        # Load atmospheric data from site-specific Vienna files
+        mjd, pressure, temperature, water_vapor_pressure = np.array(
+            [
+                io.V3GRInterface(source).read_atmospheric_conditions_at_station(
+                    station_name
+                )
+                for source in self.resources["coverage"].values()
+            ]
+        ).T
+
+        # Calculate humidity
+        humidity = self.humidity_model(temperature, water_vapor_pressure)
+
+        # Generate interpolators for atmospheric data
+        interp_type = "linear" if len(mjd) <= 3 else "cubic"
+        atmospheric_interpolators = {
+            "p": interpolate.interp1d(mjd, pressure, kind=interp_type),
+            "TC": interpolate.interp1d(mjd, temperature, kind=interp_type),
+            "hum": interpolate.interp1d(mjd, humidity, kind=interp_type),
+        }
+
+        return antenna_parameters, atmospheric_interpolators
+
     def calculate(self, obs: "Observation") -> Any:
         """Groups thermal deformation and antenna axis offset"""
+
+        # Load resources for stations that are not part of the experiment
+        # (e.g. uplink stations of a three-way Doppler link)
+        if obs.station.name not in self.loaded_resources:
+            self.loaded_resources[obs.station.name] = (
+                self.load_station_resources(obs.station.name)
+            )
+
+        # If atmospheric data is not available, return with zeros
+        if self.loaded_resources[obs.station.name][1] is None:
+            log.warning(
+                f"{self.name} delay set to zero for {obs.station.name}: "
+                "Missing antenna parameters"
+            )
+            return np.zeros_like(obs.tstamps.mjd)
 
         dt_axis_offset = self.calculate_axis_offset(obs)
         dt_thermal_deformation = self.calculate_thermal_deformation(obs)
@@ -123,15 +134,11 @@ class AntennaDelays(Delay):
 
         # Load resources
         resources = self.loaded_resources[obs.station.name]
-        if resources[1] is None:
-            log.warning(f"{self.name} delay set to zero for {obs.station.name}")
-            return np.zeros_like(obs.tstamps.jd)
 
         antenna: io.AntennaParameters = resources[0]
         assert isinstance(antenna, io.AntennaParameters)
         thermo: dict[str, Any] = resources[1]
         assert thermo is not None
-        clight = spice.clight() * 1e3
 
         # Geodetic coordinates of station
         assert obs.tstamps.location is not None  # Sanity
@@ -194,7 +201,7 @@ class AntennaDelays(Delay):
 
         # Axis offset delay
         n_air = 77.6e-6 * p / temp_k + 1.0  # Refractive index of the air
-        return -antenna.AO * np.sum(ks_uvec * ao_uvec, axis=-1) / clight * n_air
+        return -antenna.AO * np.sum(ks_uvec * ao_uvec, axis=-1) / CLIGHT * n_air
 
     @staticmethod
     def atmospheric_bending_angle(
@@ -272,9 +279,6 @@ class AntennaDelays(Delay):
         # Load resources
         resources = self.loaded_resources[obs.station.name]
         thermo: dict[str, Any] = resources[1]
-        if thermo is None:
-            log.warning(f"{self.name} delay set to zero for {obs.station.name}")
-            return np.zeros_like(obs.tstamps.jd)
 
         antenna: io.AntennaParameters = resources[0]
         assert isinstance(antenna, io.AntennaParameters)
@@ -301,7 +305,6 @@ class AntennaDelays(Delay):
         dec: np.ndarray = obs.source_dec
 
         # Calculate
-        clight = spice.clight() * 1e3
         match antenna.mount_type:
             case "MO_AZEL":
                 return (
@@ -314,7 +317,7 @@ class AntennaDelays(Delay):
                         + antenna.hv
                         - focus_factor * antenna.hs
                     )
-                ) / clight
+                ) / CLIGHT
             case "MO_EQUA":
                 return (
                     antenna.gamma_hf * dT * antenna.hf * np.sin(el)
@@ -326,9 +329,8 @@ class AntennaDelays(Delay):
                         + antenna.hv
                         - focus_factor * antenna.hs
                     )
-                ) / clight
+                ) / CLIGHT
             case "MO_XYNO" | "MO_XYEA":
-                print("using this one")
                 return (
                     antenna.gamma_hf * dT * antenna.hf * np.sin(el)
                     + antenna.gamma_hp
@@ -343,7 +345,7 @@ class AntennaDelays(Delay):
                         + antenna.hv
                         - focus_factor * antenna.hs
                     )
-                ) / clight
+                ) / CLIGHT
             case "MO_RICH":  # Misplaced equatorial (RICHMOND)
 
                 # Error of the fixed axis and inclination wrt local horizon
@@ -374,7 +376,7 @@ class AntennaDelays(Delay):
                         + antenna.hv
                         - focus_factor * antenna.hs
                     )
-                ) / clight
+                ) / CLIGHT
             case _:
                 log.error(
                     f"Failed to calculate {self.name} delay for "

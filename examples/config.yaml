@@ -59,3 +59,9 @@ Delays:
       data: "data/tropospheric" # We obtain info from site-specific V3GR
       # Fallback to default configuration if no site-specific data is available
       fallback: true
+
+UVW:
+  # Calculate UVW projections
+  calculate: true
+  # Method: ["numerical", "analytic"]
+  method: numerical 

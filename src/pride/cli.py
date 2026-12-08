@@ -1,5 +1,7 @@
 from .experiment import Experiment
+from .doppler import DopplerPredictor
 import argparse
+from .logger import log
 
 
 class PrideArgumentParser(argparse.ArgumentParser):
@@ -35,11 +37,10 @@ def process_experiment() -> None:
 
         for baseline in experiment.baselines:
 
-            # Update baseline with data from observations
-            baseline.update_with_observations()
-
-            # Update station coordinates with geophysical displacements
-            baseline.update_station_with_geophysical_displacements()
+            baseline.update_station_with_geophysical_displacements(
+                experiment.displacement_models,
+                experiment.eops,
+            )
 
             for observation in baseline.observations:
 
@@ -47,9 +48,21 @@ def process_experiment() -> None:
                 observation.update_with_source_coordinates()
 
                 # Calculate delays for the observation
-                observation.calculate_delays()
+                observation.calculate_delays(experiment.delay_models)
 
-    # Save the output
-    experiment.save_output()
+                # Calculate UVW projections for the observation
+                if experiment.setup.uvw["calculate"]:
+                    observation.calculate_uvw(
+                        experiment.setup.uvw["method"],
+                        experiment.delay_models,
+                    )
+
+        # Calculate Doppler predictions for the near-field target
+        doppler = None
+        if experiment.setup.doppler["calculate"]:
+            doppler = DopplerPredictor(experiment)
+            doppler.run()
+
+    experiment.save_output(doppler)
 
     return None

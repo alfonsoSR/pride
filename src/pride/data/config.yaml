@@ -1,16 +1,17 @@
 Catalogues:
-  # Station positions (compatible with calc and vtd)
-  station_positions: glo.sit
-  # Station velocities (compatible with calc and vtd)
-  station_velocities: glo.vel
+  # Station positions and velocities (SCHED locations file)
+  station_positions: locations.dat
+  station_velocities: locations.dat
   # Thermal deformation and axis data for antennas
   antenna_parameters: antenna-info.txt
   # Ocean loading parameters for stations
   ocean_loading: tpxo72.blq
   # Format of frequency ramping files
-  frequency_ramping: frequency_ramping/ramp
+  frequency_ramping: frequency_ramping
   # Alternative station names
   alternative_station_names: station_names.yaml
+  # Mission metadata
+  mission_metadata: spacecraft.yaml
 Configuration:
   # Celestial bodies to consider for relativistic LT corrections
   lt_correction_bodies: [
@@ -38,7 +39,3 @@ Configuration:
   lt_max_iterations: 6
   # Target precision for relativistic LT corrections
   lt_precision: 1e-15
-  # Turnaround ratio for three-way communication link
-  # NOTE: From DSN Telecommunications Link Design Handbook (201, Rev. B)
-  # NOTE: This value is only valid when uplink and downlink are in X band
-  tr_ratio: 1.1748998664886516

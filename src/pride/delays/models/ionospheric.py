@@ -1,17 +1,22 @@
 from ..core import Delay
 from typing import TYPE_CHECKING, Any
 from ...logger import log
-from astropy import time, coordinates
+from astropy import time
 from ftplib import FTP_TLS
 import unlzw3
 import gzip
 import numpy as np
 from scipy import interpolate
-from ... import io, utils
+from ... import astro, io, utils
 
 if TYPE_CHECKING:
     from pathlib import Path
     from ...experiment.observation import Observation
+    from ...station.core import Station
+
+
+DEFAULT_THREE_WAY_BANDS: tuple[str, str] = ("X", "X")
+"""Uplink and downlink bands of three-way links if not set in the Doppler section"""
 
 
 class Ionospheric(Delay):
@@ -23,17 +28,38 @@ class Ionospheric(Delay):
     - DESCRIPTION OF REQUIRED RESOURCES AND KEYS
     """
 
-    name = "Ionospheric"
-    etc = {
-        "url": "https://cddis.nasa.gov/archive/gps/products/ionex",
-        "new_format_week": 2238,
-        "gps_week_ref": time.Time("1980-01-06T00:00:00", scale="utc"),
-        "model": "igs",
-        "ftp_server": "gdc.cddis.eosdis.nasa.gov",
-        "solution_type": "FIN",
-    }
-    requires_spice = False
-    station_specific = True
+    def three_way_turnaround_ratio(self) -> float:
+        """Turnaround ratio of the three-way link of the near-field target
+
+        The uplink and downlink bands are read from the Doppler section of the configuration file (uplink_band, downlink_band), so that the delays and the Doppler predictions use the same link. If they are not set, an X/X link is assumed.
+
+        :return: Ratio of downlink and uplink frequencies
+        """
+
+        if "turnaround_ratio" in self.loaded_resources:
+            return self.loaded_resources["turnaround_ratio"]
+
+        doppler_setup = self.exp.setup.doppler
+        if "uplink_band" in doppler_setup and "downlink_band" in doppler_setup:
+            bands = (doppler_setup["uplink_band"], doppler_setup["downlink_band"])
+        else:
+            bands = DEFAULT_THREE_WAY_BANDS
+            log.warning(
+                "Uplink and downlink bands not set in the Doppler section: "
+                f"Assuming {bands[0]}/{bands[1]} three-way link for the "
+                "ionospheric delay"
+            )
+
+        ratio = astro.get_turnaround_ratio(*bands)
+        if ratio is None:
+            log.error(
+                "Failed to calculate ionospheric delay: Turnaround ratio not "
+                f"available for {bands[0]}/{bands[1]} uplink/downlink bands"
+            )
+            exit(1)
+
+        self.loaded_resources["turnaround_ratio"] = ratio
+        return ratio
 
     def ensure_resources(self) -> None:
 
@@ -68,11 +94,10 @@ class Ionospheric(Delay):
 
     def load_resources(self) -> dict[str, Any]:
 
-        log.debug(f"Loading resources for {self.name} delay")
-
         # Generate TEC maps
-        tec_epochs = time.Time([key[0] for key in self.resources["coverage"]])
-        tec_grid_interpolators: list[interpolate.RegularGridInterpolator] = []
+        tec_grid_interpolators: dict[
+            time.Time, interpolate.RegularGridInterpolator
+        ] = {}
 
         # Reference values for Earth radius and ionospheric height
         reference_earth_radius: float = NotImplemented
@@ -83,33 +108,31 @@ class Ionospheric(Delay):
 
             # Read IONEX file
             ionex_content = io.IonexInterface(source)
-            tec_interpolators, ref_height, ref_rearth = (
-                ionex_content.read_data_from_ionex_file()
-            )
+            tec_interpolators = ionex_content.generate_tec_map_interpolators()
 
             # Update reference Earth radius or check consistency
             if reference_earth_radius is NotImplemented:
-                reference_earth_radius = ref_rearth
-            elif reference_earth_radius != ref_rearth:
+                reference_earth_radius = ionex_content.ref_rearth
+            elif reference_earth_radius != ionex_content.ref_rearth:
                 log.error(
                     f"Failed to load TEC maps: "
-                    "Inconsistent reference Earth radius accross files"
+                    "Inconsistent reference Earth radius across files"
                 )
                 exit(1)
 
             # Update reference ionospheric height or check consistency
             if reference_ionospheric_height is NotImplemented:
-                reference_ionospheric_height = ref_height
-            elif reference_ionospheric_height != ref_height:
+                reference_ionospheric_height = ionex_content.ref_height
+            elif reference_ionospheric_height != ionex_content.ref_height:
                 log.error(
                     f"Failed to load TEC maps: "
-                    "Inconsistent reference ionospheric height accross files"
+                    "Inconsistent reference ionospheric height across files"
                 )
                 exit(1)
 
             # Update list of TEC map interpolators
-            for tec_interpolator in tec_interpolators:
-                tec_grid_interpolators.append(tec_interpolator)
+            for epoch, interpolator in tec_interpolators.items():
+                tec_grid_interpolators[epoch] = interpolator
 
         # Initialize resources dictionary with reference values
         resources: dict[str, Any] = {
@@ -117,37 +140,82 @@ class Ionospheric(Delay):
             "ref_rearth": reference_earth_radius,
         }
 
+        # Group TEC epochs into single time.Time object
+        tec_epochs = time.Time(list(tec_grid_interpolators.keys()))
+
+        # Keep TEC maps to load stations that are not part of the experiment
+        self.tec_epochs = tec_epochs
+        self.tec_grid_interpolators = tec_grid_interpolators
+
         # Generate a 1D TEC interpolator for each station
         for baseline in self.exp.baselines:
-
-            # Station latitude and longitude for each coverage epoch
-            coords = coordinates.EarthLocation(
-                *baseline.station.location(tec_epochs, frame="itrf").T,
-                unit="m",
-            ).to_geodetic("GRS80")
-            lat: np.ndarray = coords.lat.deg  # type: ignore
-            lon: np.ndarray = coords.lon.deg  # type: ignore
-
-            # Get TEC at station coordinates for each epoch in coverage
-            tec_at_station_coordinates: list[float] = [
-                float(tec_grid_interpolator([lon, lat])[0])
-                for tec_grid_interpolator, lon, lat in zip(
-                    tec_grid_interpolators, lon, lat
-                )
-            ]
-
-            # Generate a 1D interpolator with the TEC at station coordinates
-            # as function of the observation epoch
-            interp_type: str = (
-                "linear" if len(tec_at_station_coordinates) <= 3 else "cubic"
+            resources[baseline.station.name] = self.load_station_resources(
+                baseline.station
             )
-            resources[baseline.station.name] = interpolate.interp1d(
-                tec_epochs.mjd, tec_at_station_coordinates, kind=interp_type
-            )
+
+            # # Generate a 1D interpolator with the TEC at station coordinates
+            # # as function of the observation epoch
+            # interp_type: str = (
+            #     "linear" if len(tec_at_station_coordinates) <= 3 else "cubic"
+            # )
+            # resources[baseline.station.name] = interpolate.interp1d(
+            #     tec_epochs.mjd, tec_at_station_coordinates, kind=interp_type
+            # )
 
         return resources
 
-    def calculate(self, obs: "Observation") -> Any:
+    def load_station_resources(self, station: "Station") -> Any:
+        """Interpolator of the vertical TEC at a station as function of MJD
+
+        The station coordinates are corrected for tectonic motion only (the TEC maps
+        do not require a better accuracy). This also works for stations whose
+        position interpolators only cover a short time interval.
+
+        :param station: Station object
+        :return: Interpolator of the vertical TEC [0.1 TECU] at the station
+        """
+
+        tec_epochs = self.tec_epochs
+
+        # Station latitude and longitude for each coverage epoch
+        # TODO: REPLACE WITH GEOCENTRIC COORDINATES!!
+        coords = station.tectonic_corrected_location(tec_epochs).to_geodetic(
+            "GRS80"
+        )
+        station_latitudes: np.ndarray = coords.lat.deg  # type: ignore
+        station_longitudes: np.ndarray = coords.lon.deg  # type: ignore
+
+        # Get TEC at station coordinates for each epoch in coverage
+        station_local_tec: list[float] = [
+            float(tec_interpolator([lon, lat])[0])
+            for tec_interpolator, lon, lat in zip(
+                self.tec_grid_interpolators.values(),
+                station_longitudes,
+                station_latitudes,
+            )
+        ]
+
+        # Interpolate local TEC as function of time
+        return interpolate.interp1d(
+            tec_epochs.mjd, station_local_tec, kind="cubic"
+        )
+
+    def calculate(
+        self, obs: "Observation", frequency: np.ndarray | None = None
+    ) -> Any:
+        """Ionospheric group delay [s]
+
+        :param obs: Observation
+        :param frequency: Frequency of the signal at each epoch [Hz]. If not given, it is determined from the observation band (far-field sources) or from the frequency ramping tables (near-field sources), as before. Used by the Doppler predictions to evaluate the delay at the uplink and downlink frequencies of each leg.
+        :return: Ionospheric group delay at the observation epochs [s]
+        """
+
+        # Load resources for stations that are not part of the experiment
+        # (e.g. uplink stations of a three-way Doppler link)
+        if obs.station.name not in self.loaded_resources:
+            self.loaded_resources[obs.station.name] = (
+                self.load_station_resources(obs.station)
+            )
 
         # Get vertical TEC from station at observation epochs
         vtec = self.loaded_resources[obs.station.name](obs.tstamps.mjd)
@@ -159,6 +227,12 @@ class Ionospheric(Delay):
         # NOTE: Using model from Petrov (based on original code)
         zenith = np.arcsin(np.cos(obs.source_el) / (1.0 + (h_ref / r_earth)))
         tec = 0.1 * vtec / np.cos(zenith)
+
+        # Frequency given by the caller
+        if frequency is not None:
+            freq = np.asarray(frequency, dtype=float)
+            assert freq.shape == tec.shape  # Sanity
+            return 5.308018e10 * tec / (4.0 * np.pi**2 * freq * freq)
 
         # Get frequency of the detected signal
         freq = np.zeros_like(obs.tstamps.jd)
@@ -185,7 +259,7 @@ class Ionospheric(Delay):
                 df0 = np.sum(np.where(mask_3way, three_way["df"], 0), axis=1)
                 t0 = np.sum(np.where(mask_3way, three_way["t0"].jd, 0), axis=1)
                 dt = time.TimeDelta(uplink_tx.jd - t0, format="jd").to("s").value  # type: ignore
-                freq += (f0 + df0 * dt) * obs.exp.setup.internal["tr_ratio"]
+                freq += (f0 + df0 * dt) * self.three_way_turnaround_ratio()
 
                 # Check for lack of coverage
                 holes = np.sum(mask_3way, axis=1) == 0
